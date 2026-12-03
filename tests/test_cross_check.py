@@ -9,7 +9,10 @@ in milliseconds:
   * a DISPUTED verdict annotates the finding but NEVER removes it (the load-bearing
     property — the deterministic layer owns whether a finding exists);
   * a planted prompt-injection comment cannot make codex drop a Checkov finding;
-  * the codex-absent / not-authenticated path degrades LOUDLY, not silently;
+  * the codex-absent / too-old / no-credential path degrades LOUDLY, not silently;
+  * every `codex exec` call names its model (gpt-6.2-sol, or CODEX_MODEL) and
+    keeps `--sandbox read-only`; CODEX_API_KEY is accepted and never printed.
+    These run against a fake `codex` shell script, never the real CLI;
   * discovery candidates are appended, clearly marked, and never displace a
     first-class finding.
 
@@ -96,6 +99,40 @@ def make_finding(
 def make_payload(*findings: Dict[str, Any]) -> Dict[str, Any]:
     fs = list(findings) or [make_finding()]
     return {"findings": fs, "summary": {"total": len(fs)}}
+
+
+def write_fake_codex(
+    path,
+    *,
+    version: str = "0.173.0",
+    login_exit: int = 0,
+    login_msg: str = "Logged in using ChatGPT",
+    argv_log=None,
+    reply: str = "",
+) -> str:
+    """A shell stand-in for the codex CLI. Answers `--version`, `login status`,
+    and `exec` (records argv, writes `reply` to the --output-last-message file).
+    No network, no key, no real model."""
+    lines = [
+        "#!/bin/sh",
+        'if [ "$1" = "--version" ]; then echo "codex-cli %s"; exit 0; fi' % version,
+        'if [ "$1" = "login" ]; then echo "%s" 1>&2; exit %d; fi' % (login_msg, login_exit),
+        'if [ "$1" = "exec" ]; then',
+    ]
+    if argv_log is not None:
+        lines.append('  printf "%%s\\n" "$@" > "%s"' % argv_log)
+    lines += [
+        "  out=''; prev=''",
+        '  for a in "$@"; do if [ "$prev" = "--output-last-message" ]; then out="$a"; fi; prev="$a"; done',
+        "  cat > /dev/null",  # drain the stdin prompt
+        '  if [ -n "$out" ]; then printf "%%s" "%s" > "$out"; fi' % reply.replace('"', '\\"'),
+        "  exit 0",
+        "fi",
+        "echo 'unexpected invocation' 1>&2; exit 2",
+    ]
+    path.write_text("\n".join(lines) + "\n")
+    path.chmod(0o755)
+    return str(path)
 
 
 # ---------------------------------------------------------------------------
@@ -309,14 +346,58 @@ class TestDegradation:
 
     def test_genuine_logged_out_still_says_login(self, tmp_path, monkeypatch):
         """The other side of the split: a clean not-logged-in must still route to
-        `codex login`, not to reinstall."""
-        fake = tmp_path / "codex"
-        fake.write_text("#!/bin/sh\necho 'Not logged in' 1>&2\nexit 1\n")
-        fake.chmod(0o755)
-        monkeypatch.setenv("CODEX_BIN", str(fake))
+        `codex login` (or CODEX_API_KEY), not to reinstall."""
+        monkeypatch.delenv("CODEX_API_KEY", raising=False)
+        fake = write_fake_codex(tmp_path / "codex", login_exit=1, login_msg="Not logged in")
+        monkeypatch.setenv("CODEX_BIN", fake)
         avail = cross_check.codex_available()
         assert avail["available"] is False
         assert "not authenticated" in avail["reason"].lower()
+        assert "codex login" in avail["hint"] and "CODEX_API_KEY" in avail["hint"]
+
+    def test_too_old_codex_degrades_loudly_naming_both_versions(self, tmp_path, monkeypatch):
+        """The version gate runs BEFORE any exec call: an old CLI (0.159.2 is what
+        this machine had) fails once, with the installed and required versions
+        in the reason, and the hint says to upgrade -- not to log in."""
+        monkeypatch.setenv("CODEX_API_KEY", "sk-test-not-a-real-key")  # auth is fine; version is not
+        fake = write_fake_codex(tmp_path / "codex", version="0.159.2")
+        monkeypatch.setenv("CODEX_BIN", fake)
+        avail = cross_check.codex_available()
+        assert avail["available"] is False
+        assert "0.159.2" in avail["reason"] and cross_check.MIN_CODEX_VERSION_STR in avail["reason"]
+        assert "upgrade" in avail["hint"].lower()
+        assert "login" not in avail["reason"].lower()
+
+        payload = make_payload(make_finding())
+        logs: List[str] = []
+        result = cross_check.run_cross_check(payload, on_log=logs.append)
+        assert result["crossCheckDegraded"] is True
+        assert "0.159.2" in result["crossCheckDegradationReason"]
+        assert any("DEGRADED" in m for m in logs)
+        # Degraded before the first call: the fake never saw an `exec`.
+        assert "crossCheck" not in result["findings"][0]
+
+    def test_minimum_version_is_accepted(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("CODEX_API_KEY", raising=False)
+        fake = write_fake_codex(tmp_path / "codex", version=cross_check.MIN_CODEX_VERSION_STR)
+        monkeypatch.setenv("CODEX_BIN", fake)
+        avail = cross_check.codex_available()
+        assert avail["available"] is True
+        assert avail["version"] == cross_check.MIN_CODEX_VERSION_STR
+        assert avail["auth"] == "login"
+
+    def test_unparseable_version_degrades(self, tmp_path, monkeypatch):
+        fake = write_fake_codex(tmp_path / "codex", version="unknown")
+        monkeypatch.setenv("CODEX_BIN", fake)
+        avail = cross_check.codex_available()
+        assert avail["available"] is False
+        assert "version" in avail["reason"].lower()
+
+    def test_parse_codex_version(self):
+        assert cross_check.parse_codex_version("codex-cli 0.173.0") == (0, 173, 0)
+        assert cross_check.parse_codex_version("codex-cli 0.173.0\n") == (0, 173, 0)
+        assert cross_check.parse_codex_version("") is None
+        assert cross_check.parse_codex_version("codex-cli dev") is None
 
     def test_degraded_payload_leaves_findings_intact(self):
         payload = make_payload(make_finding("f1"), make_finding("f2", address="aws_s3_bucket.x"))
@@ -404,6 +485,120 @@ class TestAvailability:
         monkeypatch.setenv("CODEX_BIN", "/custom/codex")
         assert cross_check.codex_binary() == "/custom/codex"
         assert cross_check.codex_binary("/explicit") == "/explicit"
+
+    def test_fake_codex_on_path_is_found(self, monkeypatch, tmp_path):
+        """No CODEX_BIN: resolution falls through to PATH, and a logged-in,
+        new-enough codex there is available."""
+        monkeypatch.delenv("CODEX_BIN", raising=False)
+        monkeypatch.delenv("CODEX_API_KEY", raising=False)
+        write_fake_codex(tmp_path / "codex")
+        monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", ""))
+        avail = cross_check.codex_available()
+        assert avail["available"] is True
+        assert avail["auth"] == "login"
+
+
+# ---------------------------------------------------------------------------
+# Auth: a logged-in codex OR CODEX_API_KEY; the key is never printed
+# ---------------------------------------------------------------------------
+
+
+class TestApiKeyAuth:
+    KEY = "sk-test-0123456789-not-a-real-key"
+
+    def test_api_key_accepted_when_not_logged_in(self, tmp_path, monkeypatch):
+        """`codex login status` says no, but CODEX_API_KEY is set: that is a valid
+        headless credential (OpenAI's recommended CI path), so we are available."""
+        monkeypatch.setenv("CODEX_API_KEY", self.KEY)
+        fake = write_fake_codex(tmp_path / "codex", login_exit=1, login_msg="Not logged in")
+        monkeypatch.setenv("CODEX_BIN", fake)
+        avail = cross_check.codex_available()
+        assert avail["available"] is True
+        assert avail["auth"] == "api-key"
+
+    def test_api_key_never_appears_in_output(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CODEX_API_KEY", self.KEY)
+        fake = write_fake_codex(tmp_path / "codex", login_exit=1, reply=codex_agreed(""))
+        monkeypatch.setenv("CODEX_BIN", fake)
+        avail = cross_check.codex_available()
+        assert self.KEY not in json.dumps(avail)
+
+        logs: List[str] = []
+        result = cross_check.run_cross_check(make_payload(make_finding()), on_log=logs.append)
+        assert result["crossCheckDegraded"] is False
+        assert result["findings"][0]["crossCheck"] == "agreed"
+        assert self.KEY not in json.dumps(result)
+        assert all(self.KEY not in m for m in logs)
+        assert any("auth: api-key" in m for m in logs)
+
+    def test_empty_api_key_does_not_count(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CODEX_API_KEY", "   ")
+        fake = write_fake_codex(tmp_path / "codex", login_exit=1, login_msg="Not logged in")
+        monkeypatch.setenv("CODEX_BIN", fake)
+        assert cross_check.api_key_present() is False
+        assert cross_check.codex_available()["available"] is False
+
+    def test_logged_in_without_key_reports_login(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("CODEX_API_KEY", raising=False)
+        fake = write_fake_codex(tmp_path / "codex")
+        monkeypatch.setenv("CODEX_BIN", fake)
+        assert cross_check.codex_available()["auth"] == "login"
+
+
+# ---------------------------------------------------------------------------
+# Model argument: explicit on every call; default gpt-6.2-sol; CODEX_MODEL override
+# ---------------------------------------------------------------------------
+
+
+class TestModelArgument:
+    def _argv(self, tmp_path, monkeypatch, *, env_model=None, arg_model=None) -> List[str]:
+        if env_model is None:
+            monkeypatch.delenv("CODEX_MODEL", raising=False)
+        else:
+            monkeypatch.setenv("CODEX_MODEL", env_model)
+        log = tmp_path / "argv.txt"
+        fake = write_fake_codex(tmp_path / "codex", argv_log=str(log), reply=codex_agreed(""))
+        codex = cross_check.codex_exec_model(fake, model=arg_model, timeout=30)
+        out = codex("prompt text")
+        assert cross_check.parse_verify_response(out)["crossCheck"] == "agreed"
+        return log.read_text().splitlines()
+
+    def test_default_model_is_passed_explicitly(self, tmp_path, monkeypatch):
+        argv = self._argv(tmp_path, monkeypatch)
+        assert "--model" in argv
+        assert argv[argv.index("--model") + 1] == "gpt-6.2-sol"
+        assert cross_check.DEFAULT_CODEX_MODEL == "gpt-6.2-sol"
+
+    def test_codex_model_env_overrides_default(self, tmp_path, monkeypatch):
+        argv = self._argv(tmp_path, monkeypatch, env_model="gpt-6-luna")
+        assert argv[argv.index("--model") + 1] == "gpt-6-luna"
+
+    def test_explicit_model_beats_env(self, tmp_path, monkeypatch):
+        argv = self._argv(tmp_path, monkeypatch, env_model="gpt-6-luna", arg_model="gpt-6.2-astra")
+        assert argv[argv.index("--model") + 1] == "gpt-6.2-astra"
+
+    def test_sandbox_stays_read_only_and_prompt_from_stdin(self, tmp_path, monkeypatch):
+        argv = self._argv(tmp_path, monkeypatch)
+        assert argv[argv.index("--sandbox") + 1] == "read-only"
+        assert "--skip-git-repo-check" in argv
+        assert argv[-1] == "-"
+
+    def test_model_resolution_order(self, monkeypatch):
+        monkeypatch.delenv("CODEX_MODEL", raising=False)
+        assert cross_check.codex_model() == "gpt-6.2-sol"
+        monkeypatch.setenv("CODEX_MODEL", "gpt-6.1-terra")
+        assert cross_check.codex_model() == "gpt-6.1-terra"
+        assert cross_check.codex_model("gpt-6.2-astra") == "gpt-6.2-astra"
+
+    def test_summary_records_model_id(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("CODEX_MODEL", raising=False)
+        monkeypatch.setenv("CODEX_API_KEY", "sk-test-not-a-real-key")
+        fake = write_fake_codex(tmp_path / "codex", login_exit=1, reply=codex_agreed(""))
+        monkeypatch.setenv("CODEX_BIN", fake)
+        result = cross_check.run_cross_check(make_payload(make_finding()))
+        assert result["crossCheck"]["modelId"] == "gpt-6.2-sol"
+        result = cross_check.run_cross_check(make_payload(make_finding()), model="gpt-6-luna")
+        assert result["crossCheck"]["modelId"] == "gpt-6-luna"
 
 
 # ---------------------------------------------------------------------------
