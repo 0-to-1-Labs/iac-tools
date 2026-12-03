@@ -4,7 +4,8 @@ cross_check.py — an independent second opinion from a DIFFERENT model family.
 
 WS-16 (SPEC Phase 4, `--cross-check`). Every other LLM layer in this product is
 Claude. That is a monoculture: a blind spot Claude shares with itself is invisible
-to itself. This layer asks OpenAI's `codex` (gpt-5.x) — a different model family,
+to itself. This layer asks OpenAI's `codex` CLI (``gpt-6.2-sol`` by default,
+``CODEX_MODEL`` or ``--model`` to override) — a different model family,
 different training, different failure modes — to look at the *same* findings and
 the *same* IaC, ADVERSARIALLY. It has two jobs, and neither of them is allowed to
 touch the finding list.
@@ -39,11 +40,14 @@ SAFETY (same rules as the Claude layers, SPEC §11):
   * Parallelism is capped and every call has a per-call timeout, so a hung codex
     call cannot wedge a scan (the ``review.sh`` discipline, ported).
 
-DEGRADE LOUDLY. codex requires OAuth (`codex login`), not an API key. If the
-binary is absent or not authenticated we set ``crossCheckDegraded: true`` with a
-reason and an enable hint, print it to stderr, and continue — exactly like the
-Checkov-absent path. A ``--cross-check`` run that silently did nothing must NEVER
-look like one where codex agreed with everything.
+DEGRADE LOUDLY. codex needs Codex CLI >= 0.171.0 (the first release whose model
+catalog ships ``gpt-6.2-sol``) and one of two credentials: a logged-in ``codex``
+(`codex login`, OAuth) or ``CODEX_API_KEY`` in the environment (what OpenAI
+recommends for CI). If the binary is absent, too old, or has neither credential
+we set ``crossCheckDegraded: true`` with a reason that names what to fix and an
+enable hint, print it to stderr, and continue — exactly like the Checkov-absent
+path. A ``--cross-check`` run that silently did nothing must NEVER look like one
+where codex agreed with everything. The API key is never printed or logged.
 """
 
 from __future__ import annotations
@@ -53,6 +57,7 @@ import concurrent.futures
 import copy
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -71,12 +76,23 @@ from enrich_prompts import UNTRUSTED_PREAMBLE, wrap_untrusted  # noqa: E402
 #: Override the binary for tests / simulating absence. Same idea as CLAUDE_BIN.
 CODEX_BIN_ENV = "CODEX_BIN"
 
-#: ``None`` means "use whatever model the user configured in ~/.codex/config.toml".
-#: We deliberately do NOT hardcode a model id: a pinned id (e.g. gpt-5.3-codex)
-#: is rejected outright by a ChatGPT-account login that is entitled to a different
-#: model, which would make every real cross-check fail. Respect the user's config;
-#: only override when the caller passes --model explicitly.
-DEFAULT_CODEX_MODEL: Optional[str] = None
+#: Override the model id for one run. Same idea as CODEX_BIN.
+CODEX_MODEL_ENV = "CODEX_MODEL"
+
+#: The model we ask for, explicitly, on every ``codex exec`` call. ``gpt-6.2-sol``
+#: is the Codex CLI's own default catalog selection since 0.171.0 ($2/$10 per 1M
+#: tokens), so a ChatGPT login and an API key both resolve it. Cheaper or stronger
+#: siblings (``gpt-6-luna``, ``gpt-6.1-terra``, ``gpt-6.2-astra``) go through
+#: ``CODEX_MODEL`` or ``--model``. ``gpt-5.3-codex`` is deprecated; do not pin it.
+DEFAULT_CODEX_MODEL = "gpt-6.2-sol"
+
+#: The oldest Codex CLI whose catalog knows ``DEFAULT_CODEX_MODEL``. Checked before
+#: the first call so an old CLI fails loudly here, not once per finding.
+MIN_CODEX_VERSION = (0, 171, 0)
+MIN_CODEX_VERSION_STR = ".".join(str(n) for n in MIN_CODEX_VERSION)
+
+#: API-key credential for headless runs. Read for presence only; never printed.
+CODEX_API_KEY_ENV = "CODEX_API_KEY"
 
 #: Per-call wall-clock cap. A hung codex call must not wedge the scan (review.sh).
 DEFAULT_CALL_TIMEOUT_SECONDS = 180
@@ -97,13 +113,18 @@ VERDICT_ERROR = "error"
 VERDICTS = (VERDICT_AGREED, VERDICT_DISPUTED, VERDICT_UNCERTAIN, VERDICT_ERROR)
 
 INSTALL_HINT = (
-    "codex CLI not available. Install it (`npm install -g @openai/codex`) and "
-    "authenticate with OAuth (`codex login`) to enable --cross-check. Note: "
-    "`codex exec` requires OAuth, not OPENAI_API_KEY."
+    "codex CLI not available. Install it (`npm install -g @openai/codex`, "
+    ">= %s) and authenticate (`codex login`, or set CODEX_API_KEY) to enable "
+    "--cross-check." % MIN_CODEX_VERSION_STR
+)
+VERSION_HINT = (
+    "Upgrade codex: `npm install -g @openai/codex@latest` (>= %s is required "
+    "for the %s model catalog) to enable --cross-check." % (MIN_CODEX_VERSION_STR, DEFAULT_CODEX_MODEL)
 )
 AUTH_HINT = (
-    "codex CLI is present but not authenticated. Run `codex login` (OAuth, not "
-    "OPENAI_API_KEY) to enable --cross-check."
+    "codex CLI is present but has no credential. Run `codex login` (ChatGPT "
+    "sign-in) or export CODEX_API_KEY (OpenAI's recommended path for CI) to "
+    "enable --cross-check."
 )
 
 
@@ -121,12 +142,69 @@ def codex_binary(binary: Optional[str] = None) -> str:
     return binary or os.environ.get(CODEX_BIN_ENV) or shutil.which("codex") or "codex"
 
 
-def codex_available(binary: Optional[str] = None) -> Dict[str, Any]:
-    """Is codex present AND authenticated via OAuth?
+def codex_model(model: Optional[str] = None) -> str:
+    """Resolve the model id: explicit ``--model`` > ``CODEX_MODEL`` > the default."""
+    return model or os.environ.get(CODEX_MODEL_ENV) or DEFAULT_CODEX_MODEL
 
-    Returns ``{"available": bool, "reason": str|None, "hint": str|None}``. Both
-    failure modes are distinguished so the degradation notice can tell the user
-    exactly what to fix — install vs. login — rather than a generic "unavailable".
+
+def api_key_present() -> bool:
+    """Is ``CODEX_API_KEY`` set to something non-empty? Presence only; the value
+    is never read into a message, log line or result payload."""
+    return bool((os.environ.get(CODEX_API_KEY_ENV) or "").strip())
+
+
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+def parse_codex_version(text: str) -> Optional[tuple]:
+    """``codex --version`` prints ``codex-cli 0.173.0``; pull the triple out of it."""
+    match = _VERSION_RE.search(text or "")
+    if not match:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+_BROKEN_MARKERS = (
+    "missing optional dependency",
+    "reinstall codex",
+    "cannot find module",
+    "error: ",
+    "throw new error",
+)
+
+
+def _broken_install(proc: "subprocess.CompletedProcess[str]") -> Optional[Dict[str, Any]]:
+    """Distinguish "codex could not run at all" (a broken/partial install -- e.g.
+    the node wrapper missing its platform binary) from "codex ran and said no".
+    Telling an already-authenticated user to `codex login` sends them to fix the
+    wrong thing; the real fix is reinstalling codex.
+    """
+    blob = ((proc.stderr or "") + (proc.stdout or "")).lower()
+    if not any(m in blob for m in _BROKEN_MARKERS):
+        return None
+    tail = ((proc.stderr or proc.stdout or "").strip().splitlines() or ["unknown"])[-1]
+    return {
+        "available": False,
+        "reason": "codex is installed but failed to run (not an auth problem): %s" % tail,
+        "hint": "Reinstall codex: npm install -g @openai/codex. "
+        "(Your login is fine; the CLI itself could not start.)",
+    }
+
+
+def codex_available(binary: Optional[str] = None) -> Dict[str, Any]:
+    """Is codex present, new enough, AND holding a credential?
+
+    Returns ``{"available": bool, "reason": str|None, "hint": str|None}`` plus
+    ``"version"`` (the installed triple as a string, once known) and ``"auth"``
+    (``"api-key"`` or ``"login"``, once available). Every failure mode is
+    distinguished so the degradation notice can tell the user exactly what to fix —
+    install vs. upgrade vs. credential — rather than a generic "unavailable".
+
+    The checks run in order, and each is one subprocess at most:
+      1. the binary exists;
+      2. ``codex --version`` >= ``MIN_CODEX_VERSION`` (so the model catalog has
+         ``DEFAULT_CODEX_MODEL``);
+      3. ``CODEX_API_KEY`` is set, OR ``codex login status`` exits 0.
     """
     resolved = codex_binary(binary)
     # An explicit path (CODEX_BIN) that does not exist is the "simulate absence"
@@ -138,43 +216,59 @@ def codex_available(binary: Optional[str] = None) -> Dict[str, Any]:
     elif shutil.which(resolved) is None:
         return {"available": False, "reason": "codex binary not on PATH", "hint": INSTALL_HINT}
 
+    # 2. Version gate — before the first real call, so an old CLI fails once, loudly.
     try:
-        proc = subprocess.run(
-            [resolved, "login", "status"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        proc = subprocess.run([resolved, "--version"], capture_output=True, text=True, timeout=30)
     except FileNotFoundError:
         return {"available": False, "reason": "codex binary not found", "hint": INSTALL_HINT}
     except (OSError, subprocess.SubprocessError) as exc:
-        return {"available": False, "reason": "could not run `codex login status`: %s" % exc, "hint": INSTALL_HINT}
+        return {"available": False, "reason": "could not run `codex --version`: %s" % exc, "hint": INSTALL_HINT}
+    if proc.returncode != 0:
+        broken = _broken_install(proc)
+        if broken:
+            return broken
+        return {"available": False, "reason": "`codex --version` failed (exit %d)" % proc.returncode, "hint": INSTALL_HINT}
+    version = parse_codex_version((proc.stdout or "") + (proc.stderr or ""))
+    if version is None:
+        return {
+            "available": False,
+            "reason": "could not determine the codex version from `codex --version`; %s or newer is required"
+            % MIN_CODEX_VERSION_STR,
+            "hint": VERSION_HINT,
+        }
+    version_str = ".".join(str(n) for n in version)
+    if version < MIN_CODEX_VERSION:
+        return {
+            "available": False,
+            "reason": "codex CLI is too old for --cross-check (installed: %s, required: %s or newer)"
+            % (version_str, MIN_CODEX_VERSION_STR),
+            "hint": VERSION_HINT,
+            "version": version_str,
+        }
+
+    # 3. Credential. An API key in the environment is accepted as-is: `codex exec`
+    # reads CODEX_API_KEY itself and `codex login status` says nothing about it.
+    # We only check presence; the value never enters a message or the payload.
+    if api_key_present():
+        return {"available": True, "reason": None, "hint": None, "version": version_str, "auth": "api-key"}
+
+    try:
+        proc = subprocess.run([resolved, "login", "status"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"available": False, "reason": "could not run `codex login status`: %s" % exc, "hint": INSTALL_HINT, "version": version_str}
 
     if proc.returncode != 0:
-        # Distinguish "codex ran and said not-logged-in" from "codex could not run
-        # at all" (a broken/partial install -- e.g. the node wrapper missing its
-        # platform binary). Telling an already-authenticated user to `codex login`
-        # sends them to fix the wrong thing; the real fix is reinstalling codex.
-        blob = ((proc.stderr or "") + (proc.stdout or "")).lower()
-        broken_markers = (
-            "missing optional dependency",
-            "reinstall codex",
-            "cannot find module",
-            "error: ",
-            "throw new error",
-        )
-        if any(m in blob for m in broken_markers):
-            tail = ((proc.stderr or proc.stdout or "").strip().splitlines() or ["unknown"])[-1]
-            return {
-                "available": False,
-                "reason": (
-                    "codex is installed but failed to run (not an auth problem): %s" % tail
-                ),
-                "hint": "Reinstall codex: npm install -g @openai/codex. "
-                "(Your login is fine; the CLI itself could not start.)",
-            }
-        return {"available": False, "reason": "codex is not authenticated (codex login status failed)", "hint": AUTH_HINT}
-    return {"available": True, "reason": None, "hint": None}
+        broken = _broken_install(proc)
+        if broken:
+            broken["version"] = version_str
+            return broken
+        return {
+            "available": False,
+            "reason": "codex is not authenticated (codex login status failed and CODEX_API_KEY is not set)",
+            "hint": AUTH_HINT,
+            "version": version_str,
+        }
+    return {"available": True, "reason": None, "hint": None, "version": version_str, "auth": "login"}
 
 
 # ---------------------------------------------------------------------------
@@ -464,7 +558,7 @@ def candidate_to_finding(candidate: Dict[str, Any], index: int) -> Dict[str, Any
             "resourceAddress": address,
         },
         "_note": (
-            "UN-DEDUPED second-opinion candidate from codex (gpt-5.x). NOT a "
+            "UN-DEDUPED second-opinion candidate from codex (OpenAI). NOT a "
             "first-class finding: it did not pass the deterministic layer and its "
             "severity is a codex proposal, not a reviewed seed. For human review."
         ),
@@ -479,19 +573,25 @@ def candidate_to_finding(candidate: Dict[str, Any], index: int) -> Dict[str, Any
 def codex_exec_model(
     binary: Optional[str] = None,
     *,
-    model: Optional[str] = DEFAULT_CODEX_MODEL,
+    model: Optional[str] = None,
     module_root: Optional[str] = None,
     timeout: int = DEFAULT_CALL_TIMEOUT_SECONDS,
 ) -> CodexFn:
-    """A ``CodexFn`` backed by ``codex exec`` (headless, OAuth, read-only sandbox).
+    """A ``CodexFn`` backed by ``codex exec`` (headless, read-only sandbox).
 
-    The prompt is piped on stdin; the agent's final message is captured via
+    The model is always passed explicitly (``--model``, resolved by
+    ``codex_model()``: argument > ``CODEX_MODEL`` > ``gpt-6.2-sol``) so a run
+    never silently inherits whatever ``~/.codex/config.toml`` says. The prompt is
+    piped on stdin; the agent's final message is captured via
     ``--output-last-message`` so we do not have to parse the JSONL event stream.
     ``--sandbox read-only`` and ``--skip-git-repo-check`` keep it from writing
     anything, and the whole excerpt is already in the prompt so it rarely needs
-    file access at all. A per-call ``timeout`` bounds a hung call.
+    file access at all. A per-call ``timeout`` bounds a hung call. Credentials
+    (``codex login`` state or ``CODEX_API_KEY``) reach codex through its own
+    inherited environment; this function never touches them.
     """
     resolved = codex_binary(binary)
+    resolved_model = codex_model(model)
 
     def _call(prompt: str) -> str:
         last_message = tempfile.NamedTemporaryFile(
@@ -508,9 +608,9 @@ def codex_exec_model(
             "never",
             "--output-last-message",
             last_message.name,
+            "--model",
+            resolved_model,
         ]
-        if model:  # else use the user's configured default (~/.codex/config.toml)
-            cmd += ["--model", model]
         if module_root:
             cmd += ["--cd", module_root]
         cmd += ["-"]  # read prompt from stdin
@@ -624,9 +724,13 @@ def cross_check(
     discover: bool = False,
     target_severities: Sequence[str] = DEFAULT_TARGET_SEVERITIES,
     max_parallel: int = DEFAULT_MAX_PARALLEL,
+    model: Optional[str] = None,
     on_log: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """Annotate ``payload['findings']`` with codex verdicts. Returns a NEW payload.
+
+    ``model`` is recorded in the summary (``crossCheck.modelId``) so a report says
+    which OpenAI model gave the second opinion; it is not used to call anything.
 
     The input finding set is preserved element-for-element — this is asserted on
     the way out (``_assert_findings_survive``). codex verdicts only add keys.
@@ -717,6 +821,7 @@ def cross_check(
 
     result["crossCheck"] = {
         "model": "codex",
+        "modelId": model,
         "checked": len(targets),
         "agreed": agreed,
         "disputed": disputed,
@@ -769,7 +874,7 @@ def run_cross_check(
     module_root: Optional[str] = None,
     codex: Optional[CodexFn] = None,
     binary: Optional[str] = None,
-    model: Optional[str] = DEFAULT_CODEX_MODEL,
+    model: Optional[str] = None,
     cross_check_all: bool = False,
     discover: bool = False,
     max_parallel: int = DEFAULT_MAX_PARALLEL,
@@ -778,15 +883,22 @@ def run_cross_check(
 ) -> Dict[str, Any]:
     """Top-level entry: check availability, degrade loudly if absent, else annotate.
 
-    If ``codex`` is injected (tests) we skip the availability probe and use it —
-    that is the seam that makes the mechanics testable without codex installed.
+    The availability probe (binary, version >= ``MIN_CODEX_VERSION``, credential)
+    runs ONCE here, before the first ``codex exec``. If ``codex`` is injected
+    (tests) we skip the probe and use it — that is the seam that makes the
+    mechanics testable without codex installed.
     """
     log = on_log or (lambda _m: None)
+    resolved_model = codex_model(model)
     if codex is None:
         avail = codex_available(binary)
         if not avail["available"]:
             return degraded_payload(payload, avail["reason"], avail["hint"], on_log=log)
-        codex = codex_exec_model(binary, model=model, module_root=module_root, timeout=timeout)
+        log(
+            "codex CLI %s, auth: %s, model: %s"
+            % (avail.get("version") or "?", avail.get("auth") or "?", resolved_model)
+        )
+        codex = codex_exec_model(binary, model=resolved_model, module_root=module_root, timeout=timeout)
 
     return cross_check(
         payload,
@@ -795,6 +907,7 @@ def run_cross_check(
         cross_check_all=cross_check_all,
         discover=discover,
         max_parallel=max_parallel,
+        model=resolved_model,
         on_log=log,
     )
 
@@ -806,14 +919,20 @@ def run_cross_check(
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Cross-check findings with codex (gpt-5.x) — an independent second "
-        "opinion from a different model family (SPEC Phase 4 --cross-check)."
+        description="Cross-check findings with OpenAI's codex CLI (%s by default) — an "
+        "independent second opinion from a different model family (SPEC Phase 4 "
+        "--cross-check). Needs codex >= %s and `codex login` or CODEX_API_KEY."
+        % (DEFAULT_CODEX_MODEL, MIN_CODEX_VERSION_STR)
     )
     parser.add_argument("--findings", required=True, help="merge_findings.py output JSON (or {'findings':[...]})")
     parser.add_argument("--module", default=None, help="Terraform root, so codex can see the IaC in context")
     parser.add_argument("--cross-check-all", action="store_true", help="Check every finding, not just critical/high")
     parser.add_argument("--discover", action="store_true", help="Also ask codex what we missed (un-deduped candidates)")
-    parser.add_argument("--model", default=DEFAULT_CODEX_MODEL, help="codex model id (default: user's ~/.codex/config.toml)")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="codex model id (default: $%s, else %s)" % (CODEX_MODEL_ENV, DEFAULT_CODEX_MODEL),
+    )
     parser.add_argument("--max-parallel", type=int, default=DEFAULT_MAX_PARALLEL)
     parser.add_argument("--timeout", type=int, default=DEFAULT_CALL_TIMEOUT_SECONDS, help="per-call timeout (s)")
     parser.add_argument("--out", default="-", help="Output path (default: stdout)")
@@ -850,14 +969,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 __all__ = [
     "CodexFn",
     "DEFAULT_CODEX_MODEL",
+    "MIN_CODEX_VERSION",
+    "MIN_CODEX_VERSION_STR",
     "VERDICTS",
     "VERDICT_AGREED",
     "VERDICT_DISPUTED",
     "VERDICT_UNCERTAIN",
     "VERDICT_ERROR",
+    "api_key_present",
     "codex_available",
     "codex_binary",
     "codex_exec_model",
+    "codex_model",
+    "parse_codex_version",
     "build_verify_prompt",
     "build_discovery_prompt",
     "parse_verify_response",
