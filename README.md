@@ -109,9 +109,20 @@ The gate answers `ask` or `deny`, never `allow`.
 
 ## Experimental, opt-in flags
 
-- `--cross-check` sends findings and the IaC they reference to OpenAI Codex
-  for a second opinion. Your code leaves this machine. Codex can annotate
-  confidence; it cannot delete a finding.
+- `--cross-check` sends findings and the IaC they reference to OpenAI through
+  the `codex` CLI (`codex exec --sandbox read-only`) for a second opinion. Your
+  code leaves this machine for a second vendor. Codex can annotate confidence;
+  it cannot delete a finding.
+  - Model: `gpt-6.2-sol` by default ($2 / $10 per 1M tokens), passed explicitly
+    on every call. Override with `CODEX_MODEL=<id>` or `--model <id>`, for
+    example `gpt-6-luna` (cheaper) or `gpt-6.2-astra` (stronger).
+    `gpt-5.3-codex` is deprecated; do not pin it.
+  - Codex CLI 0.171.0 or newer (the first catalog with `gpt-6.2-sol`). The
+    version is checked once, before the first call; an older CLI degrades the
+    run loudly and names the installed and required versions.
+  - Auth, one of two: a logged-in `codex` (`codex login`, ChatGPT sign-in), or
+    `CODEX_API_KEY` in the environment (OpenAI's recommended path for CI, billed
+    at API prices). The key is read for presence only and is never printed.
 - `--live` verifies static findings against the ambient AWS account, read-only
   (`Describe*`, `Get*`, `List*` only, enforced at the call boundary). It never
   enumerates resources outside the IaC and never adds a finding.

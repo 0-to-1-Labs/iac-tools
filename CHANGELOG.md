@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.0 (2026-12-02)
+
+### Changed
+- `security-scan --cross-check` now passes an explicit model to `codex exec`:
+  `gpt-6.2-sol` by default, `CODEX_MODEL` or `--model` to override. It requires
+  Codex CLI 0.171.0 or newer, checked once before the first call, and accepts
+  either a logged-in `codex` or `CODEX_API_KEY`. The key is never printed.
+  `gpt-5.x` wording is gone; `gpt-5.3-codex` is deprecated upstream.
+
 ## 2.0.0 (2026-10-06)
 
 iac-tools replaces two plugins. Both old names are mapped to `iac-tools` in the

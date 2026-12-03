@@ -41,7 +41,7 @@ prompt. Never `terraform apply`, never `terraform plan` against a real backend.
 | `--format` | `markdown`, `json`, `sarif` | `markdown` | Output format |
 | `--severity` | `critical`, `high`, `medium`, `low` | `medium` | Reporting floor and the CI gate threshold |
 | `--iac-format` | `terraform`, `cloudformation`, `kubernetes`, `docker-compose` | detected | Parser and Checkov framework set. Kubernetes and Compose are findings-only |
-| `--cross-check` | none | off | Experimental, opt-in. Second opinion from OpenAI Codex. Sends findings and IaC off the machine |
+| `--cross-check` | none | off | Experimental, opt-in. Second opinion from OpenAI Codex (`gpt-6.2-sol`; `CODEX_MODEL` overrides). Sends findings and IaC off the machine. Needs Codex CLI >= 0.171.0 and `codex login` or `CODEX_API_KEY` |
 | `--live` | none | off | Experimental, opt-in. Read-only verification against the ambient AWS account |
 
 Exit codes: `0` clean at or above the floor, `1` findings at or above the floor, `2` scan
@@ -71,7 +71,7 @@ IaC directory (default: the current directory). Formats: `terraform`,
 | `emit_sarif.py` | SARIF 2.1.0 from a JSON report. Refuses on a degraded parse. | `python3 ${CLAUDE_PLUGIN_ROOT}/skills/security-scan/scripts/emit_sarif.py report.json --out results.sarif` |
 | `baseline.py` | Diff against a base ref; stale entries and suppressions with reasons. | `python3 ${CLAUDE_PLUGIN_ROOT}/skills/security-scan/scripts/baseline.py $TARGET --help` |
 | `llm_fix.py` | The remediation loop for the catalog's tail (see the remediation agent). Shells out to an isolated `claude -p`. | `python3 ${CLAUDE_PLUGIN_ROOT}/skills/security-scan/scripts/llm_fix.py --module $TARGET --file main.tf --findings merged.json --rule CKV_AWS_355` |
-| `cross_check.py` | **Experimental, opt-in.** Sends findings and IaC to OpenAI Codex for a second opinion. Data leaves the machine. | only when the user passes `--cross-check` |
+| `cross_check.py` | **Experimental, opt-in.** Sends findings and IaC to OpenAI Codex (`gpt-6.2-sol`; `CODEX_MODEL` overrides) for a second opinion. Data leaves the machine. Needs Codex CLI >= 0.171.0 and `codex login` or `CODEX_API_KEY`. | only when the user passes `--cross-check` |
 | `live_verify.py` | **Experimental, opt-in.** Read-only verification against a real AWS account. Not yet run against one. | only when the user passes `--live` |
 
 ## Workflow
